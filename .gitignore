@@ -1,0 +1,38 @@
+# Terraform working dirs
+**/.terraform/*
+
+# Lock files (reusable module: consumers pin their own providers)
+.terraform.lock.hcl
+
+# State
+*.tfstate
+*.tfstate.*
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Variable files (may contain secrets)
+*.tfvars
+*.tfvars.json
+
+# Local overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI config
+.terraformrc
+terraform.rc
+
+# Plan output
+*.tfplan
+
+# Claude Code local files
+.claude/settings.local.json
+.claude/.cc-writes
+
+# Local editors/macos files
+.DS_Store
+.idea
