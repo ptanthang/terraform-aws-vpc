@@ -1,11 +1,24 @@
 locals {
-  create_public  = length(var.public_subnets) > 0
-  create_private = length(var.private_subnets) > 0
-  create_nat     = var.enable_nat_gateway && local.create_public && local.create_private
+  create_public = length(var.public_subnets) > 0
 
-  # One NAT per public subnet (one per AZ), or a single shared NAT
-  nat_gateways_wanted = var.single_nat_gateway ? 1 : length(var.public_subnets)
-  nat_count           = local.create_nat ? local.nat_gateways_wanted : 0
+  # First public subnet (by key) in each AZ: the subnet that hosts that AZ's NAT gateway
+  public_subnet_keys_by_az = {
+    for key, subnet in var.public_subnets : subnet.availability_zone => key...
+  }
+  private_azs = distinct([for subnet in values(var.private_subnets) : subnet.availability_zone])
+
+  # NAT gateways are keyed by AZ. The shared NAT goes in the first AZ that has both
+  # subnet types, or in the first public AZ when no AZ has both.
+  shared_nat_az = try(
+    sort(setintersection(keys(local.public_subnet_keys_by_az), local.private_azs))[0],
+    sort(keys(local.public_subnet_keys_by_az))[0],
+    null
+  )
+
+  nat_azs = !var.enable_nat_gateway ? [] : var.single_nat_gateway ? [local.shared_nat_az] : local.private_azs
+  nat_gateways = {
+    for az in local.nat_azs : az => sort(local.public_subnet_keys_by_az[az])[0]
+  }
 }
 
 ################################################################################
@@ -20,6 +33,14 @@ resource "aws_vpc" "this" {
   tags = merge(var.tags, { Name = var.name })
 }
 
+# Declaring no rules removes the allow-all rules that AWS adds by default
+resource "aws_default_security_group" "this" {
+  count = var.manage_default_security_group ? 1 : 0
+
+  vpc_id = aws_vpc.this.id
+  tags   = merge(var.tags, { Name = "${var.name}-default" })
+}
+
 ################################################################################
 # Public subnets
 ################################################################################
@@ -32,15 +53,15 @@ resource "aws_internet_gateway" "this" {
 }
 
 resource "aws_subnet" "public" {
-  count = length(var.public_subnets)
+  for_each = var.public_subnets
 
   vpc_id                  = aws_vpc.this.id
-  cidr_block              = var.public_subnets[count.index]
-  availability_zone       = element(var.azs, count.index)
+  cidr_block              = each.value.cidr_block
+  availability_zone       = each.value.availability_zone
   map_public_ip_on_launch = var.map_public_ip_on_launch
 
   tags = merge(var.tags, var.public_subnet_tags, {
-    Name = "${var.name}-public-${element(var.azs, count.index)}"
+    Name = "${var.name}-public-${each.key}"
   })
 }
 
@@ -60,9 +81,9 @@ resource "aws_route" "public_internet" {
 }
 
 resource "aws_route_table_association" "public" {
-  count = length(var.public_subnets)
+  for_each = var.public_subnets
 
-  subnet_id      = aws_subnet.public[count.index].id
+  subnet_id      = aws_subnet.public[each.key].id
   route_table_id = aws_route_table.public[0].id
 }
 
@@ -71,20 +92,20 @@ resource "aws_route_table_association" "public" {
 ################################################################################
 
 resource "aws_eip" "nat" {
-  count = local.nat_count
+  for_each = local.nat_gateways
 
   domain = "vpc"
-  tags   = merge(var.tags, { Name = "${var.name}-nat-${count.index}" })
+  tags   = merge(var.tags, { Name = "${var.name}-nat-${each.key}" })
 
   depends_on = [aws_internet_gateway.this]
 }
 
 resource "aws_nat_gateway" "this" {
-  count = local.nat_count
+  for_each = local.nat_gateways
 
-  allocation_id = aws_eip.nat[count.index].id
-  subnet_id     = aws_subnet.public[count.index].id
-  tags          = merge(var.tags, { Name = "${var.name}-nat-${count.index}" })
+  allocation_id = aws_eip.nat[each.key].id
+  subnet_id     = aws_subnet.public[each.value].id
+  tags          = merge(var.tags, { Name = "${var.name}-nat-${each.key}" })
 
   depends_on = [aws_internet_gateway.this]
 }
@@ -94,36 +115,120 @@ resource "aws_nat_gateway" "this" {
 ################################################################################
 
 resource "aws_subnet" "private" {
-  count = length(var.private_subnets)
+  for_each = var.private_subnets
 
   vpc_id            = aws_vpc.this.id
-  cidr_block        = var.private_subnets[count.index]
-  availability_zone = element(var.azs, count.index)
+  cidr_block        = each.value.cidr_block
+  availability_zone = each.value.availability_zone
 
   tags = merge(var.tags, var.private_subnet_tags, {
-    Name = "${var.name}-private-${element(var.azs, count.index)}"
+    Name = "${var.name}-private-${each.key}"
   })
 }
 
 # One route table per private subnet so each can point at its AZ's NAT
 resource "aws_route_table" "private" {
-  count = length(var.private_subnets)
+  for_each = var.private_subnets
 
   vpc_id = aws_vpc.this.id
-  tags   = merge(var.tags, { Name = "${var.name}-private-${element(var.azs, count.index)}" })
+  tags   = merge(var.tags, { Name = "${var.name}-private-${each.key}" })
 }
 
 resource "aws_route" "private_nat" {
-  count = local.create_nat ? length(var.private_subnets) : 0
+  for_each = var.enable_nat_gateway ? var.private_subnets : {}
 
-  route_table_id         = aws_route_table.private[count.index].id
+  route_table_id         = aws_route_table.private[each.key].id
   destination_cidr_block = "0.0.0.0/0"
-  nat_gateway_id         = aws_nat_gateway.this[count.index % local.nat_count].id
+  nat_gateway_id         = aws_nat_gateway.this[var.single_nat_gateway ? local.shared_nat_az : each.value.availability_zone].id
 }
 
 resource "aws_route_table_association" "private" {
-  count = length(var.private_subnets)
+  for_each = var.private_subnets
 
-  subnet_id      = aws_subnet.private[count.index].id
-  route_table_id = aws_route_table.private[count.index].id
+  subnet_id      = aws_subnet.private[each.key].id
+  route_table_id = aws_route_table.private[each.key].id
+}
+
+################################################################################
+# S3 gateway endpoint
+################################################################################
+
+data "aws_vpc_endpoint_service" "s3" {
+  count = var.enable_s3_endpoint ? 1 : 0
+
+  service      = "s3"
+  service_type = "Gateway"
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  count = var.enable_s3_endpoint ? 1 : 0
+
+  vpc_id            = aws_vpc.this.id
+  service_name      = data.aws_vpc_endpoint_service.s3[0].service_name
+  vpc_endpoint_type = "Gateway"
+  route_table_ids = concat(
+    aws_route_table.public[*].id,
+    values(aws_route_table.private)[*].id
+  )
+
+  tags = merge(var.tags, { Name = "${var.name}-s3" })
+}
+
+################################################################################
+# Flow logs
+################################################################################
+
+resource "aws_cloudwatch_log_group" "flow_logs" {
+  count = var.enable_flow_logs ? 1 : 0
+
+  name              = "/aws/vpc-flow-logs/${aws_vpc.this.id}"
+  retention_in_days = var.flow_logs_retention_days
+  tags              = var.tags
+}
+
+resource "aws_iam_role" "flow_logs" {
+  count = var.enable_flow_logs ? 1 : 0
+
+  name_prefix = "${substr(var.name, 0, 27)}-flow-logs-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "vpc-flow-logs.amazonaws.com" }
+    }]
+  })
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy" "flow_logs" {
+  count = var.enable_flow_logs ? 1 : 0
+
+  name = "write-flow-logs"
+  role = aws_iam_role.flow_logs[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "logs:CreateLogStream",
+        "logs:DescribeLogStreams",
+        "logs:PutLogEvents",
+      ]
+      Resource = "${aws_cloudwatch_log_group.flow_logs[0].arn}:*"
+    }]
+  })
+}
+
+resource "aws_flow_log" "this" {
+  count = var.enable_flow_logs ? 1 : 0
+
+  vpc_id          = aws_vpc.this.id
+  traffic_type    = "ALL"
+  log_destination = aws_cloudwatch_log_group.flow_logs[0].arn
+  iam_role_arn    = aws_iam_role.flow_logs[0].arn
+  tags            = merge(var.tags, { Name = var.name })
+
+  depends_on = [aws_iam_role_policy.flow_logs]
 }
